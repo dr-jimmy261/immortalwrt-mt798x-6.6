@@ -42,59 +42,65 @@
 		};
 	};
 
-    gpio-leds {
+	gpio-leds {
 		compatible = "gpio-leds";
 
-      	led-0 {
-			label = "wt:4g:green";
-			color = <LED_COLOR_ID_GREEN>;
-			gpios = <&pio 11 GPIO_ACTIVE_HIGH>;
+		5gblue {
+			label = "wt:blue:5gblue";
+			gpios = <&pio 12 0>;
+			linux,default-trigger = "none";
 			default-state = "off";
 		};
-        
-        led-1 {
-			label = "wt:5g:yellow";
-            color = <LED_COLOR_ID_YELLOW>;
-			gpios = <&pio 13 GPIO_ACTIVE_HIGH>;
-			default-state = "off";
-        };
 
-        led-2 {
-			label = "wt:5g:blue";
-            color = <LED_COLOR_ID_BLUE>;
-			gpios = <&pio 9 GPIO_ACTIVE_HIGH>;
+		5gyellow {
+			label = "wt:blue:5gyellow";
+			gpios = <&pio 11 0>;
+			linux,default-trigger = "none";
 			default-state = "off";
-        };
+		};
 
-        led-3 {
-			label = "wt:wifi:blue";
-            color = <LED_COLOR_ID_BLUE>;
-			gpios = <&pio 4 GPIO_ACTIVE_HIGH>;
+		wifi {
+			label = "wt:blue:wifi";
+			gpios = <&pio 9 0>;
+			linux,default-trigger = "none";
 			default-state = "off";
-        };
+		};
 
-        led-4 {
-			label = "wt:power:blue";
-            color = <LED_COLOR_ID_BLUE>;
-			function = LED_FUNCTION_POWER;
-			gpios = <&pio 5 GPIO_ACTIVE_HIGH>;
-			default-state = "on";
-        };
-
-        led-5 {
-			label = "wt:4g:blue";
-            color = <LED_COLOR_ID_BLUE>;
-			gpios = <&pio 12 GPIO_ACTIVE_HIGH>;
+		4gblue {
+			label = "wt:blue:4gblue";
+			gpios = <&pio 10 0>;
+			linux,default-trigger = "none";
 			default-state = "off";
-        };
+		};
 
-        led-6 {
-			label = "wt:4g:yellow";
-            color = <LED_COLOR_ID_YELLOW>;
-			gpios = <&pio 10 GPIO_ACTIVE_HIGH>;
+		4gyellow {
+			label = "wt:blue:4gyellow";
+			gpios = <&pio 13 0>;
+			linux,default-trigger = "none";
 			default-state = "off";
-        };
-    };
+		};
+
+		lan2 {
+			label = "wt:blue:lan2";
+			gpios = <&pio 4 1>;
+			linux,default-trigger = "none";
+			default-state = "off";
+		};
+
+		lan3 {
+			label = "wt:blue:lan3";
+			gpios = <&pio 22 1>;
+			linux,default-trigger = "none";
+			default-state = "off";
+		};
+
+		wan {
+			label = "wt:blue:wan";
+			gpios = <&pio 8 1>;
+			linux,default-trigger = "none";
+			default-state = "off";
+		};
+	};
 
 	gpio-export {
 		compatible = "gpio-export";
@@ -153,7 +159,6 @@
 	};
 };
 
-
 &mdio_bus {
 	switch: switch@1f {
 		compatible = "mediatek,mt7531";
@@ -171,19 +176,14 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
-		port@0 {
-			reg = <0>;
-			label = "lan1";
+		port@3 {
+			reg = <3>;
+			label = "wan";
 		};
 
 		port@1 {
 			reg = <1>;
 			label = "lan2";
-		};
-
-		port@2 {
-			reg = <2>;
-			label = "wan";
 		};
 
 		port@6 {
@@ -198,9 +198,13 @@
 				pause;
 			};
 		};
+
+		port@2 {
+			reg = <2>;
+			label = "lan1";
+		};
 	};
 };
-
 
 &spi0 {
 	pinctrl-names = "default";
