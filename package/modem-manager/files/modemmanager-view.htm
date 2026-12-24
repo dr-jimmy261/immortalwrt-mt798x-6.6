@@ -68,6 +68,23 @@ end
 .carrier-detail-label { display:block; font-size:10px; text-transform:uppercase; opacity:.5; }
 .carrier-detail-value { display:block; font-size:12px; font-weight:600; overflow-wrap:anywhere; }
 .signal-empty { display:none; padding:25px; text-align:center; opacity:.6; }
+.control-toolbar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+.control-toolbar .control-progress { margin-left:auto; font-size:12px; opacity:.75; }
+.control-card { border:1px solid rgba(127,127,127,.3); border-radius:8px; padding:16px; background:rgba(127,127,127,.05); }
+.control-grid { display:grid; grid-template-columns:repeat(3,minmax(140px,1fr)); gap:12px 18px; margin-bottom:16px; }
+.control-item { min-width:0; }
+.control-label { display:block; margin-bottom:3px; font-size:11px; text-transform:uppercase; letter-spacing:.04em; opacity:.55; }
+.control-value { display:block; font-size:14px; font-weight:600; overflow-wrap:anywhere; }
+.control-current { font-size:18px; color:#368cdd; }
+.control-form { display:flex; align-items:flex-end; gap:10px; padding-top:14px; border-top:1px solid rgba(127,127,127,.2); flex-wrap:wrap; }
+.control-form-field { min-width:220px; flex:1; }
+.control-form-field label { display:block; margin-bottom:5px; font-size:11px; text-transform:uppercase; letter-spacing:.04em; opacity:.65; }
+.control-form-field select { width:100%; }
+.control-reason { margin:12px 0 0; font-size:12px; opacity:.72; }
+.control-reason.error { color:#c62828; opacity:1; }
+.control-reason.success { color:#16803c; opacity:1; }
+.at-preset-meta { display:block; margin-top:5px; font-size:11px; opacity:.65; }
+.at-preset-meta.warning { color:#b36b00; opacity:1; }
 .sms-toolbar { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:12px; }
 .sms-toolbar span { font-size:12px; opacity:.75; }
 .sms-storage { margin-bottom:12px; }
@@ -121,6 +138,9 @@ end
 	.signal-toolbar .signal-updated { width:100%; margin-left:0; }
 	.signal-meta { grid-template-columns:repeat(2,minmax(0,1fr)); }
 	.carrier-grid { grid-template-columns:1fr; }
+	.control-grid { grid-template-columns:1fr; }
+	.control-form-field { min-width:100%; }
+	.control-form input { width:100%; }
 	.sms-storage-grid { grid-template-columns:1fr; }
 	.sms-storage-action input { width:100%; }
 	.sms-layout { display:block; height:65vh; }
@@ -142,6 +162,7 @@ end
 <div class="tabs">
 	<a class="tab active" id="tab-btn-status" onclick="showTab('status')"><%:Status%></a>
 	<a class="tab" id="tab-btn-signal" onclick="showTab('signal')"><%:Signal%></a>
+	<a class="tab" id="tab-btn-control" onclick="showTab('control')"><%:Control%></a>
 	<a class="tab" id="tab-btn-sms" onclick="showTab('sms')"><%:SMS%></a>
 	<a class="tab" id="tab-btn-log" onclick="showTab('log')"><%:Log%></a>
 </div>
@@ -247,22 +268,11 @@ end
 	<div class="cbi-value">
 		<label class="cbi-value-title"><%:Preset Commands%></label>
 		<div class="cbi-value-field">
-			<select id="at-preset" onchange="document.getElementById('at-cmd').value=this.value">
-				<option value="">-- <%:Select command%> --</option>
-				<option value="ATI">ATI</option>
-				<option value="AT+CPIN?">AT+CPIN?</option>
-				<option value="AT+COPS?">AT+COPS?</option>
-				<option value="AT+CFUN?">AT+CFUN?</option>
-				<option value="AT+CGDCONT?">AT+CGDCONT?</option>
-				<option value="AT+GTCCINFO?">AT+GTCCINFO?</option>
-				<option value="AT+GTCAINFO?">AT+GTCAINFO?</option>
-				<option value="AT+MTSM=1">AT+MTSM=1</option>
-				<option value="AT+DEBUG?">AT+DEBUG?</option>
-				<option value="AT+TEMP?">AT+TEMP?</option>
-				<option value='AT+QENG="servingcell"'>AT+QENG="servingcell"</option>
-				<option value="AT+QCAINFO">AT+QCAINFO</option>
-				<option value="AT+QTEMP">AT+QTEMP</option>
+			<select id="at-preset" onchange="selectATPreset()">
+				<option value=""><%:Loading commands...%></option>
 			</select>
+			<span class="at-preset-meta" id="at-preset-identity"><%:Detecting modem...%></span>
+			<span class="at-preset-meta" id="at-preset-note"></span>
 		</div>
 	</div>
 
@@ -310,6 +320,31 @@ end
 	<div id="signal-empty" class="signal-empty">No carrier information available.</div>
 
 </div><!-- /tab-signal -->
+
+<div id="tab-control" style="display:none">
+	<div class="control-toolbar">
+		<input type="button" class="cbi-button cbi-button-apply" id="control-refresh" value="<%:Refresh%>" onclick="loadControl()" />
+		<span class="control-progress" id="control-progress" role="status" aria-live="polite"></span>
+	</div>
+	<div class="control-card">
+		<div class="control-grid">
+			<div class="control-item"><span class="control-label"><%:Vendor%></span><span class="control-value" id="control-vendor">-</span></div>
+			<div class="control-item"><span class="control-label"><%:Model%></span><span class="control-value" id="control-model">-</span></div>
+			<div class="control-item"><span class="control-label"><%:Bus%></span><span class="control-value" id="control-bus">-</span></div>
+			<div class="control-item"><span class="control-label"><%:Watchdog Mode%></span><span class="control-value" id="control-connection-mode">-</span></div>
+			<div class="control-item"><span class="control-label"><%:Current Data Mode%></span><span class="control-value control-current" id="control-current-mode">-</span></div>
+			<div class="control-item"><span class="control-label"><%:Raw Value%></span><span class="control-value" id="control-raw-mode">-</span></div>
+		</div>
+		<div class="control-form">
+			<div class="control-form-field">
+				<label for="control-target"><%:Switch Data Mode%></label>
+				<select id="control-target" onchange="updateControlButton()"><option value="">-- <%:No supported targets%> --</option></select>
+			</div>
+			<input type="button" class="cbi-button cbi-button-apply" id="control-apply" value="<%:Apply & Reboot%>" onclick="applyControlMode()" disabled />
+		</div>
+		<p class="control-reason" id="control-reason"></p>
+	</div>
+</div><!-- /tab-control -->
 
 <div id="tab-sms" style="display:none">
 	<fieldset class="cbi-section sms-storage">
@@ -405,6 +440,12 @@ var signalBusy = false;
 var modemStatusBusy = false;
 var currentTab = 'status';
 var manualAtBusy = false;
+var controlBusy = false;
+var controlJobActive = false;
+var controlSwitchEnabled = false;
+var controlSessionId = '';
+var controlCurrentId = '';
+var controlPollTimer = null;
 var smsBusy = false;
 var smsRequest = null;
 var smsGeneration = 0;
@@ -418,6 +459,10 @@ var smsSendReason = 'Waiting for modem status...';
 var smsSentMessages = [];
 var smsSessionId = '';
 var smsComposeNew = false;
+var atPresetBusy = false;
+var atPresetReloadPending = false;
+var atPresetStateKey = '';
+var atSafeCommands = {};
 
 function smsElement(parent, tag, className, text) {
 	var el = document.createElement(tag);
@@ -631,7 +676,7 @@ function loadSms() {
 		document.getElementById('sms-status').textContent = 'Modem or SIM unavailable. Refresh after it is ready.';
 		return;
 	}
-	if (signalBusy || manualAtBusy) {
+	if (signalBusy || manualAtBusy || controlBusy || controlJobActive) {
 		document.getElementById('sms-status').textContent = 'Waiting for the current modem query...';
 		clearTimeout(smsWaitTimer);
 		smsWaitTimer = setTimeout(loadSms, 250);
@@ -709,7 +754,7 @@ function loadSms() {
 }
 
 function saveSmsStorage() {
-	if (smsBusy || signalBusy || manualAtBusy) return;
+	if (smsBusy || signalBusy || manualAtBusy || controlBusy || controlJobActive) return;
 	var mem1 = document.getElementById('sms-mem1').value;
 	var mem2 = document.getElementById('sms-mem2').value;
 	var mem3 = document.getElementById('sms-mem3').value;
@@ -749,7 +794,7 @@ function saveSmsStorage() {
 }
 
 function sendSms() {
-	if (smsBusy || signalBusy || manualAtBusy || !smsSendAvailable) return;
+	if (smsBusy || signalBusy || manualAtBusy || controlBusy || controlJobActive || !smsSendAvailable) return;
 	var recipient = document.getElementById('sms-recipient').value || '';
 	var message = document.getElementById('sms-compose-text').value || '';
 	var textInfo = smsTextInfo(message);
@@ -765,7 +810,7 @@ function sendSms() {
 	document.getElementById('sms-status').textContent = 'Sending message...';
 	var xhr = new XMLHttpRequest();
 	xhr.open('POST', '<%=luci.dispatcher.build_url("admin", "network", "modemmanager", "sms-send")%>', true);
-	xhr.timeout = 30000;
+	xhr.timeout = 150000;
 	xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
 
 	function finish(networkError) {
@@ -808,7 +853,7 @@ function sendSms() {
 }
 
 function deleteSms(message, indexes, button) {
-	if (smsBusy || signalBusy || manualAtBusy || !indexes.length) return;
+	if (smsBusy || signalBusy || manualAtBusy || controlBusy || controlJobActive || !indexes.length) return;
 	var excerpt = message.text.length > 60 ? message.text.slice(0, 57) + '...' : message.text;
 	if (!confirm('Delete this message from ' + (message.sender || 'Unknown sender') + '?\n\n' + excerpt)) return;
 	smsBusy = true;
@@ -848,6 +893,216 @@ function deleteSms(message, indexes, button) {
 	xhr.send('token=' + encodeURIComponent('<%=token%>') + '&indexes=' + encodeURIComponent(indexes.join(',')) + '&mem1=' + encodeURIComponent(smsStorage.mem1));
 }
 
+function controlJobRunning(status) {
+	return ['queued', 'applying', 'rebooting', 'recovering', 'verifying'].indexOf(status || '') !== -1;
+}
+
+function updateControlButton() {
+	var select = document.getElementById('control-target');
+	var apply = document.getElementById('control-apply');
+	apply.disabled = controlBusy || controlJobActive || !controlSwitchEnabled || !select.value || select.value === controlCurrentId;
+}
+
+function renderControl(data) {
+	var job = data.job || {};
+	controlJobActive = controlJobRunning(job.status);
+	controlSwitchEnabled = data.switch_enabled === true;
+	controlSessionId = data.session_id || controlSessionId;
+	controlCurrentId = data.current_id || '';
+	document.getElementById('control-vendor').textContent = data.vendor || '-';
+	document.getElementById('control-model').textContent = data.model && data.model !== 'unknown' ? data.model : '-';
+	document.getElementById('control-bus').textContent = data.bus ? data.bus.toUpperCase() : '-';
+	document.getElementById('control-connection-mode').textContent = data.connection_mode || '-';
+	document.getElementById('control-current-mode').textContent = data.current_mode || '-';
+	document.getElementById('control-raw-mode').textContent = data.raw_mode || '-';
+
+	var select = document.getElementById('control-target');
+	var previous = select.value;
+	while (select.firstChild) select.removeChild(select.firstChild);
+	var options = Array.isArray(data.options) ? data.options : [];
+	if (!options.length) {
+		var empty = document.createElement('option');
+		empty.value = '';
+		empty.textContent = '-- No supported targets --';
+		select.appendChild(empty);
+	} else {
+		options.forEach(function(option) {
+			var item = document.createElement('option');
+			item.value = option.id || '';
+			item.textContent = option.label || option.id || '';
+			if (item.value === controlCurrentId) item.textContent += ' (current)';
+			select.appendChild(item);
+		});
+		if (previous && options.some(function(option) { return option.id === previous; })) select.value = previous;
+		else {
+			var alternative = options.find(function(option) { return option.id !== controlCurrentId; });
+			select.value = alternative ? alternative.id : controlCurrentId;
+		}
+	}
+	select.disabled = !controlSwitchEnabled || controlJobActive || controlBusy;
+
+	var reason = document.getElementById('control-reason');
+	var progress = document.getElementById('control-progress');
+	// The current-mode field already confirms a completed switch. Keep progress
+	// and failures visible, but do not leave a redundant success notice behind.
+	var message = job.status === 'succeeded' ? (data.error || data.reason || '') :
+		(job.message || data.error || data.reason || '');
+	reason.textContent = message;
+	reason.className = 'control-reason' + (job.status === 'failed' || data.error ? ' error' : '');
+	progress.textContent = controlJobActive ? 'Mode change in progress…' : '';
+	document.getElementById('control-refresh').disabled = controlBusy || controlJobActive;
+	updateControlButton();
+
+	if (controlPollTimer) {
+		clearTimeout(controlPollTimer);
+		controlPollTimer = null;
+	}
+	if (controlJobActive && currentTab === 'control') {
+		controlPollTimer = setTimeout(loadControl, 2000);
+	} else if (job.status === 'succeeded') {
+		loadModemStatus();
+	}
+}
+
+function loadControl() {
+	if (controlBusy || currentTab !== 'control') return;
+	controlBusy = true;
+	document.getElementById('control-refresh').disabled = true;
+	document.getElementById('control-progress').textContent = controlJobActive ? 'Checking progress…' : 'Reading modem mode…';
+	updateControlButton();
+	var xhr = new XMLHttpRequest();
+	xhr.open('GET', '<%=luci.dispatcher.build_url("admin", "network", "modemmanager", "control")%>?_=' + Date.now(), true);
+	xhr.timeout = 30000;
+	function finish(networkError) {
+		controlBusy = false;
+		if (networkError) {
+			renderControl({ available: false, switch_enabled: false, reason: 'Unable to query the modem mode.' });
+			return;
+		}
+		var data;
+		try { data = JSON.parse(xhr.responseText || '{}'); }
+		catch (e) { data = { available: false, switch_enabled: false, error: 'Invalid mode response from the router.' }; }
+		renderControl(data);
+	}
+	xhr.onload = function() { finish(false); };
+	xhr.onerror = xhr.ontimeout = function() { finish(true); };
+	xhr.send();
+}
+
+function applyControlMode() {
+	var select = document.getElementById('control-target');
+	var target = select.value;
+	var label = select.options[select.selectedIndex] ? select.options[select.selectedIndex].text.replace(' (current)', '') : target;
+	if (!target || !controlSwitchEnabled || controlBusy || controlJobActive || target === controlCurrentId) return;
+	if (!confirm('Switch the modem data mode to ' + label + '?\n\nThe cellular connection and USB modem will restart. Connectivity may be unavailable for up to two minutes.')) return;
+
+	controlBusy = true;
+	controlJobActive = true;
+	document.getElementById('control-progress').textContent = 'Starting mode change…';
+	document.getElementById('control-reason').textContent = '';
+	updateControlButton();
+	var xhr = new XMLHttpRequest();
+	xhr.open('POST', '<%=luci.dispatcher.build_url("admin", "network", "modemmanager", "control-switch")%>', true);
+	xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+	xhr.timeout = 30000;
+	function finish(networkError) {
+		controlBusy = false;
+		var data = {};
+		try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
+		if (networkError || data.error || data.accepted !== true) {
+			controlJobActive = false;
+			renderControl({ available: true, switch_enabled: controlSwitchEnabled, session_id: controlSessionId, current_id: controlCurrentId, reason: data.error || 'Unable to start the mode change.' });
+			return;
+		}
+		document.getElementById('control-reason').textContent = data.message || 'Mode switch started.';
+		loadControl();
+	}
+	xhr.onload = function() { finish(false); };
+	xhr.onerror = xhr.ontimeout = function() { finish(true); };
+	xhr.send('token=' + encodeURIComponent('<%=token%>') + '&mode=' + encodeURIComponent(target) + '&session_id=' + encodeURIComponent(controlSessionId));
+}
+
+function selectATPreset() {
+	var select = document.getElementById('at-preset');
+	var option = select.options[select.selectedIndex];
+	var note = document.getElementById('at-preset-note');
+	if (!option || !option.value) {
+		note.textContent = '';
+		note.className = 'at-preset-meta';
+		return;
+	}
+	document.getElementById('at-cmd').value = option.value;
+	var advanced = option.getAttribute('data-risk') === 'advanced';
+	note.textContent = advanced ? 'Advanced command - confirmation is required before sending.' : '';
+	note.className = 'at-preset-meta' + (advanced ? ' warning' : '');
+}
+
+function renderATPresets(data) {
+	var select = document.getElementById('at-preset');
+	var identity = document.getElementById('at-preset-identity');
+	var previous = select.value;
+	select.textContent = '';
+	atSafeCommands = {};
+
+	var placeholder = document.createElement('option');
+	placeholder.value = '';
+	placeholder.textContent = '-- Select command --';
+	select.appendChild(placeholder);
+
+	(data.groups || []).forEach(function(group) {
+		var optgroup = document.createElement('optgroup');
+		optgroup.label = group.label || 'Commands';
+		(group.commands || []).forEach(function(item) {
+			if (!item || !item.command) return;
+			var option = document.createElement('option');
+			option.value = item.command;
+			option.textContent = (item.label || item.command) + ' — ' + item.command;
+			option.setAttribute('data-risk', item.risk === 'safe' ? 'safe' : 'advanced');
+			if (item.risk === 'safe') atSafeCommands[item.command] = true;
+			optgroup.appendChild(option);
+		});
+		if (optgroup.children.length) select.appendChild(optgroup);
+	});
+
+	var matched = false;
+	for (var i = 0; i < select.options.length; i++) {
+		if (select.options[i].value === previous) { select.value = previous; matched = true; break; }
+	}
+	if (!matched) select.value = '';
+	var vendor = data.vendor_label && data.vendor_label !== 'Unknown' ? data.vendor_label : 'General commands only';
+	var platform = data.platform && data.platform !== 'unknown' ? ' / ' + data.platform.charAt(0).toUpperCase() + data.platform.slice(1) : '';
+	identity.textContent = vendor + platform;
+	selectATPreset();
+}
+
+function loadATPresets() {
+	if (atPresetBusy) { atPresetReloadPending = true; return; }
+	atPresetBusy = true;
+	var xhr = new XMLHttpRequest();
+	xhr.open('GET', '<%=luci.dispatcher.build_url("admin", "network", "modemmanager", "at-presets")%>?_=' + Date.now(), true);
+	xhr.timeout = 15000;
+	function finish(error) {
+		atPresetBusy = false;
+		var data;
+		if (!error) {
+			try { data = JSON.parse(xhr.responseText || '{}'); }
+			catch (e) { error = true; }
+		}
+		if (error || xhr.status !== 200 || !data || !Array.isArray(data.groups)) {
+			document.getElementById('at-preset-identity').textContent = 'Unable to load command presets.';
+		} else {
+			renderATPresets(data);
+		}
+		if (atPresetReloadPending) {
+			atPresetReloadPending = false;
+			loadATPresets();
+		}
+	}
+	xhr.onload = function() { finish(false); };
+	xhr.onerror = xhr.ontimeout = function() { finish(true); };
+	xhr.send();
+}
+
 function loadModemStatus() {
 	if (modemStatusBusy) return;
 	modemStatusBusy = true;
@@ -869,14 +1124,20 @@ function loadModemStatus() {
 			clearSms('Modem changed. Refresh messages for the new modem.');
 		}
 		smsSessionId = nextSession;
+		var nextAtPresetStateKey = [nextSession, data.modem || '', data.at_device || '', state].join('|');
+		if (nextAtPresetStateKey !== atPresetStateKey) {
+			atPresetStateKey = nextAtPresetStateKey;
+			loadATPresets();
+		}
 		if (smsUnavailable && (smsBusy || smsThreads.length || smsWaitTimer)) {
 			clearSms('Modem or SIM unavailable. Refresh after it is ready.');
 		}
 		var atDevice = data.at_device || '';
-		smsSendAvailable = !smsUnavailable && /^\/dev\/ttyUSB[0-9]+$/.test(atDevice);
+		var smsCapablePort = /^\/dev\/ttyUSB[0-9]+$/.test(atDevice) ||
+			/^\/dev\/(?:mhi_(?:DUN|AT)|wwan0at0)$/.test(atDevice);
+		smsSendAvailable = !smsUnavailable && smsCapablePort;
 		if (smsUnavailable) smsSendReason = 'Modem or SIM unavailable.';
-		else if (/^\/dev\/(mhi_|wwan)/.test(atDevice)) smsSendReason = 'SMS sending is temporarily unavailable for PCIe modems.';
-		else if (!smsSendAvailable) smsSendReason = 'SMS sending requires a confirmed USB AT port.';
+		else if (!smsSendAvailable) smsSendReason = 'SMS sending requires a confirmed compatible AT port.';
 		else smsSendReason = '';
 		updateSmsComposer();
 		var hasModem = state !== 'no_modem' && state !== 'rebooting' && data.modem && data.modem !== 'unknown';
@@ -910,18 +1171,22 @@ function showTab(name) {
 	currentTab = name;
 	var statusTab = document.getElementById('tab-status');
 	var signalTab = document.getElementById('tab-signal');
+	var controlTab = document.getElementById('tab-control');
 	var smsTab = document.getElementById('tab-sms');
 	var logTab = document.getElementById('tab-log');
 	var statusBtn = document.getElementById('tab-btn-status');
 	var signalBtn = document.getElementById('tab-btn-signal');
+	var controlBtn = document.getElementById('tab-btn-control');
 	var smsBtn = document.getElementById('tab-btn-sms');
 	var logBtn = document.getElementById('tab-btn-log');
 	statusTab.style.display = 'none';
 	signalTab.style.display = 'none';
+	controlTab.style.display = 'none';
 	smsTab.style.display = 'none';
 	logTab.style.display = 'none';
 	statusBtn.className = 'tab';
 	signalBtn.className = 'tab';
+	controlBtn.className = 'tab';
 	smsBtn.className = 'tab';
 	logBtn.className = 'tab';
 	if (name === 'signal') {
@@ -931,6 +1196,10 @@ function showTab(name) {
 		if (document.getElementById('signal-autorefresh').checked && !signalAutoRefreshTimer) {
 			signalAutoRefreshTimer = setInterval(loadSignal, 10000);
 		}
+	} else if (name === 'control') {
+		controlTab.style.display = '';
+		controlBtn.className = 'tab active';
+		loadControl();
 	} else if (name === 'sms') {
 		smsTab.style.display = '';
 		smsBtn.className = 'tab active';
@@ -947,24 +1216,36 @@ function showTab(name) {
 		clearInterval(signalAutoRefreshTimer);
 		signalAutoRefreshTimer = null;
 	}
+	if (name !== 'control' && controlPollTimer) {
+		clearTimeout(controlPollTimer);
+		controlPollTimer = null;
+	}
 }
 
 function sendAT() {
-	var cmd = document.getElementById('at-cmd').value;
+	var cmd = document.getElementById('at-cmd').value.trim();
 	var output = document.getElementById('at-output');
 	if (!cmd) { output.value = 'Please enter a command'; return; }
-	if (smsBusy || manualAtBusy || signalBusy) { output.value = 'A modem query is in progress. Try again shortly.'; return; }
+	if (smsBusy || manualAtBusy || signalBusy || controlBusy || controlJobActive) { output.value = 'A modem query is in progress. Try again shortly.'; return; }
+	var advanced = atSafeCommands[cmd] !== true;
+	if (advanced && !confirm('Send this advanced AT command?\n\n' + cmd + '\n\nThis command may change modem configuration, interrupt connectivity, or restart the modem.')) return;
 	manualAtBusy = true;
 	output.value = 'Sending ' + cmd + '...';
 	var xhr = new XMLHttpRequest();
-	xhr.open('GET', '<%=luci.dispatcher.build_url("admin", "network", "modemmanager", "at")%>?cmd=' + encodeURIComponent(cmd), true);
+	xhr.open('POST', '<%=luci.dispatcher.build_url("admin", "network", "modemmanager", "at")%>', true);
+	xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+	xhr.timeout = 30000;
 	xhr.onreadystatechange = function() {
 		if (xhr.readyState == 4) {
 			manualAtBusy = false;
 			output.value = xhr.responseText || 'No response';
 		}
 	};
-	xhr.send();
+	xhr.onerror = xhr.ontimeout = function() {
+		manualAtBusy = false;
+		output.value = 'AT request failed or timed out.';
+	};
+	xhr.send('token=' + encodeURIComponent('<%=token%>') + '&cmd=' + encodeURIComponent(cmd) + '&confirmed=' + (advanced ? '1' : '0'));
 }
 
 function refreshLog() {
@@ -1124,7 +1405,7 @@ function renderSignalDashboard(data) {
 }
 
 function loadSignal() {
-	if (signalBusy || smsBusy || manualAtBusy) return;
+	if (signalBusy || smsBusy || manualAtBusy || controlBusy || controlJobActive) return;
 	signalBusy = true;
 	var status = document.getElementById('signal-status');
 	var xhr = new XMLHttpRequest();
@@ -1176,6 +1457,7 @@ function loadSignal() {
 
 document.addEventListener('DOMContentLoaded', function() {
 	document.getElementById('signal-autorefresh').addEventListener('change', toggleSignalAutoRefresh);
+	loadATPresets();
 	loadModemStatus();
 	setInterval(loadModemStatus, 2000);
 });

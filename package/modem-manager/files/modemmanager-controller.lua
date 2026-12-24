@@ -3,6 +3,7 @@ require("luci.util")
 
 local at_lock = "/tmp/modem-at.lock"
 local at_lock_owner = nil
+local at_catalog_path = "/usr/share/modem-manager/at-command-presets.json"
 
 local function acquire_at_lock()
     if luci.sys.call("mkdir " .. at_lock .. " 2>/dev/null") ~= 0 then
@@ -40,16 +41,155 @@ local function release_at_lock()
     at_lock_owner = nil
 end
 
+local function load_at_catalog()
+    local f = io.open(at_catalog_path, "r")
+    if not f then return nil, "AT command catalog is not installed." end
+    local raw = f:read("*a") or ""
+    f:close()
+
+    local json = require("luci.jsonc")
+    local catalog = json.parse(raw)
+    if type(catalog) ~= "table" or type(catalog.general) ~= "table" or type(catalog.vendors) ~= "table" then
+        return nil, "AT command catalog is invalid."
+    end
+    return catalog
+end
+
+local function detect_at_identity(state)
+    if state.status == "disabled" or state.status == "no_modem" or state.status == "rebooting" then
+        return "", "unknown", ""
+    end
+    local model = state.modem or ""
+    local upper = model:upper()
+    local vendor = ""
+
+    -- Check distinctive manufacturer/model names before broad Quectel-style
+    -- model prefixes (for example Sierra also uses EMxxxx names).
+    if upper:find("FIBOCOM", 1, true) or upper:match("FM%d%d%d") or upper:match("NL%d%d%d") or
+       upper:find("L610", 1, true) or upper:find("RW350", 1, true) then
+        vendor = "fibocom"
+    elseif upper:find("FOXCONN", 1, true) or upper:find("T99W", 1, true) or
+           upper:find("T77W", 1, true) or upper:find("DP25", 1, true) then
+        vendor = "foxconn"
+    elseif upper:find("SIERRA", 1, true) or upper:match("EM7%d%d%d") or
+           upper:match("EM9[12]%d%d") then
+        vendor = "sierra"
+    elseif upper:find("MEIG", 1, true) or upper:find("SRM8", 1, true) then
+        vendor = "meig"
+    elseif upper:find("HUAWEI", 1, true) or upper:find("MH5000", 1, true) or
+           upper:find("MT5700", 1, true) or upper:find("MT5710", 1, true) or upper == "S10" then
+        vendor = "huawei"
+    elseif upper:find("SIMCOM", 1, true) or upper:match("SIM%d%d%d%d") then
+        vendor = "simcom"
+    elseif upper:find("QUECTEL", 1, true) or upper:match("RM%d%d%d") or upper:match("RG%d%d%d") or
+           upper:match("EC%d%d") or upper:match("EG%d%d") or upper:match("EP%d%d") or
+           upper:match("EM0%d") or upper:match("EM1%d%d") then
+        vendor = "quectel"
+    end
+
+    local platform = "unknown"
+    if vendor == "fibocom" then
+        if upper:find("FM350", 1, true) or upper:find("RW350", 1, true) then
+            platform = "mediatek"
+        elseif upper:find("FM650", 1, true) or upper:find("NL668", 1, true) or
+               upper:find("NL678", 1, true) or upper:find("L610", 1, true) then
+            platform = "unisoc"
+        else
+            platform = "qualcomm"
+        end
+    elseif vendor == "quectel" then
+        if upper:find("RM500U", 1, true) or upper:find("RG200U", 1, true) then
+            platform = "unisoc"
+        elseif upper:find("RG801", 1, true) then
+            platform = "hisilicon"
+        else
+            platform = "qualcomm"
+        end
+    elseif vendor == "meig" then
+        platform = upper:find("SRM821", 1, true) and "unisoc" or "qualcomm"
+    elseif vendor == "huawei" then
+        platform = upper:find("MH5000%-82") and "unisoc" or "hisilicon"
+    elseif vendor ~= "" then
+        platform = "qualcomm"
+    end
+
+    return vendor, platform, model
+end
+
+local function build_at_preset_data(catalog, state)
+    local vendor, platform, model = detect_at_identity(state)
+    local vendor_data = vendor ~= "" and catalog.vendors[vendor] or nil
+    local vendor_label = vendor_data and vendor_data.label or "Unknown"
+    local general_safe, general_advanced, vendor_safe, vendor_advanced = {}, {}, {}, {}
+    local seen = {}
+
+    local function add_commands(source, safe_target, advanced_target)
+        if type(source) ~= "table" then return end
+        for _, item in ipairs(source) do
+            if type(item) == "table" and type(item.label) == "string" and type(item.command) == "string" and
+               item.command ~= "" and not seen[item.command] then
+                local target = item.risk == "safe" and safe_target or advanced_target
+                table.insert(target, { label = item.label, command = item.command, risk = item.risk == "safe" and "safe" or "advanced" })
+                seen[item.command] = true
+            end
+        end
+    end
+
+    add_commands(catalog.general, general_safe, general_advanced)
+    if vendor_data then
+        add_commands(vendor_data.common, vendor_safe, vendor_advanced)
+        if type(vendor_data.platforms) == "table" then
+            add_commands(vendor_data.platforms[platform], vendor_safe, vendor_advanced)
+        end
+    end
+
+    local groups = {}
+    local function add_group(label, risk, commands)
+        if #commands > 0 then table.insert(groups, { label = label, risk = risk, commands = commands }) end
+    end
+    add_group("General", "safe", general_safe)
+    add_group("General - Advanced", "advanced", general_advanced)
+    if vendor_data then
+        add_group(vendor_label .. " Diagnostics", "safe", vendor_safe)
+        add_group(vendor_label .. " - Advanced", "advanced", vendor_advanced)
+    end
+
+    return {
+        model = model,
+        vendor = vendor,
+        vendor_label = vendor_label,
+        platform = platform,
+        groups = groups
+    }
+end
+
+local function at_command_is_safe(cmd)
+    local catalog = load_at_catalog()
+    if not catalog then return false end
+    local data = build_at_preset_data(catalog, get_modem_state())
+    for _, group in ipairs(data.groups) do
+        if group.risk == "safe" then
+            for _, item in ipairs(group.commands) do
+                if item.command == cmd then return true end
+            end
+        end
+    end
+    return false
+end
+
 function index()
     entry({"admin", "network", "modemmanager"}, template("modemmanager/view"), _("Cellular Manager"), 60).dependent = true
     -- Hidden action entries (not shown in navigation)
     entry({"admin", "network", "modemmanager", "reinit"}, call("action_reinit")).leaf = true
     entry({"admin", "network", "modemmanager", "reboot"}, call("action_reboot")).leaf = true
     entry({"admin", "network", "modemmanager", "save"}, call("action_save")).leaf = true
-    entry({"admin", "network", "modemmanager", "at"}, call("action_at")).leaf = true
+    entry({"admin", "network", "modemmanager", "at"}, post("action_at")).leaf = true
+    entry({"admin", "network", "modemmanager", "at-presets"}, call("action_at_presets")).leaf = true
     entry({"admin", "network", "modemmanager", "log"}, call("action_log")).leaf = true
     entry({"admin", "network", "modemmanager", "signal"}, call("action_signal")).leaf = true
     entry({"admin", "network", "modemmanager", "status"}, call("action_status")).leaf = true
+    entry({"admin", "network", "modemmanager", "control"}, call("action_control")).leaf = true
+    entry({"admin", "network", "modemmanager", "control-switch"}, post("action_control_switch")).leaf = true
     entry({"admin", "network", "modemmanager", "sms"}, post("action_sms")).leaf = true
     entry({"admin", "network", "modemmanager", "sms-settings"}, post("action_sms_settings")).leaf = true
     entry({"admin", "network", "modemmanager", "sms-delete"}, post("action_sms_delete")).leaf = true
@@ -86,9 +226,22 @@ end
 
 function action_at()
     local cmd = luci.http.formvalue("cmd") or ""
+    cmd = cmd:match("^%s*(.-)%s*$") or ""
     if cmd == "" then
         luci.http.prepare_content("text/plain")
         luci.http.write("ERROR: No command specified")
+        return
+    end
+    if #cmd > 512 or cmd:find("[\r\n%z]") then
+        luci.http.status(400, "Bad Request")
+        luci.http.prepare_content("text/plain")
+        luci.http.write("ERROR: Invalid AT command")
+        return
+    end
+    if not at_command_is_safe(cmd) and luci.http.formvalue("confirmed") ~= "1" then
+        luci.http.status(409, "Conflict")
+        luci.http.prepare_content("text/plain")
+        luci.http.write("ERROR: This command requires advanced confirmation")
         return
     end
 
@@ -168,6 +321,20 @@ function action_at()
     luci.http.write(result)
 end
 
+function action_at_presets()
+    luci.http.header("Cache-Control", "no-store")
+    luci.http.prepare_content("application/json")
+
+    local catalog, err = load_at_catalog()
+    local json = require("luci.jsonc")
+    if not catalog then
+        luci.http.status(500, "Internal Server Error")
+        luci.http.write(json.stringify({ error = err or "Unable to load AT command catalog.", groups = {} }))
+        return
+    end
+    luci.http.write(json.stringify(build_at_preset_data(catalog, get_modem_state())))
+end
+
 function action_log()
     luci.http.prepare_content("text/plain")
     local f = io.open("/tmp/modem-watchdog.log", "r")
@@ -214,6 +381,57 @@ function action_signal()
         return
     end
 
+    luci.http.write(result)
+end
+
+function action_control()
+    luci.http.header("Cache-Control", "no-store")
+    luci.http.prepare_content("application/json")
+
+    local result = luci.sys.exec("/usr/bin/modem-mode --status 2>/dev/null")
+    local json = require("luci.jsonc")
+    local data = json.parse(result or "")
+    if type(data) ~= "table" then
+        luci.http.status(502, "Bad Gateway")
+        luci.http.write('{"available":false,"switch_enabled":false,"error":"Unable to query modem mode."}')
+        return
+    end
+    luci.http.write(result)
+end
+
+function action_control_switch()
+    luci.http.header("Cache-Control", "no-store")
+    luci.http.prepare_content("application/json")
+
+    local mode = luci.http.formvalue("mode") or ""
+    local session_id = luci.http.formvalue("session_id") or ""
+    local allowed = {
+        qmi_rmnet = true, ecm = true, mbim = true, rndis = true,
+        ncm = true, rmnet = true, ecm_ncm = true
+    }
+    if not allowed[mode] then
+        luci.http.status(400, "Bad Request")
+        luci.http.write('{"error":"Invalid modem mode."}')
+        return
+    end
+    if session_id == "" or #session_id > 96 or not session_id:match("^[%w%._%-]+$") then
+        luci.http.status(400, "Bad Request")
+        luci.http.write('{"error":"Invalid modem session."}')
+        return
+    end
+
+    local command = "/usr/bin/modem-mode --start " .. luci.util.shellquote(mode) .. " " .. luci.util.shellquote(session_id) .. " 2>/dev/null"
+    local result = luci.sys.exec(command)
+    local json = require("luci.jsonc")
+    local data = json.parse(result or "")
+    if type(data) ~= "table" then
+        luci.http.status(502, "Bad Gateway")
+        luci.http.write('{"error":"Unable to start the modem mode change."}')
+        return
+    end
+    if data.accepted ~= true then
+        luci.http.status(409, "Conflict")
+    end
     luci.http.write(result)
 end
 

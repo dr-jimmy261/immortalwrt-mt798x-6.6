@@ -1,0 +1,591 @@
+#!/bin/ash
+# Query and safely change a USB modem's data-interface composition.
+
+STATE_FILE="${MODEM_STATE_FILE:-/tmp/modem-state}"
+JOB_FILE="${MODEM_MODE_JOB_FILE:-/tmp/modem-mode.state}"
+JOB_TMP="${JOB_FILE}.$$"
+MODE_LOCK="${MODEM_MODE_LOCK:-/tmp/modem-mode.lock}"
+AT_LOCK="${MODEM_AT_LOCK:-/tmp/modem-at.lock}"
+LOG_FILE="${MODEM_MODE_LOG:-/tmp/modem-mode.log}"
+SERVICE="${MODEM_MANAGER_SERVICE:-/etc/init.d/modem-manager}"
+REBOOT_WAIT="${MODEM_MODE_REBOOT_WAIT:-20}"
+VERIFY_TIMEOUT="${MODEM_MODE_VERIFY_TIMEOUT:-90}"
+AT_LOCK_OWNED=0
+SERVICE_STOPPED=0
+WORKER_DONE=0
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g; s/\r/\\r/g; s/\n/\\n/g'
+}
+
+state_get() {
+  sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | head -n 1
+}
+
+load_state() {
+  STATE_MODEM=$(state_get modem)
+  STATE_MODE=$(state_get mode)
+  STATE_BUS=$(state_get bus)
+  STATE_APN=$(state_get apn)
+  STATE_AT=$(state_get at_device)
+  STATE_STATUS=$(state_get status)
+  STATE_SESSION=$(state_get session_id)
+  case "$STATE_AT" in
+    /dev/mhi_*|/dev/wwan*) [ -z "$STATE_BUS" -o "$STATE_BUS" = "unknown" ] && STATE_BUS="pcie" ;;
+    /dev/ttyUSB*) [ -z "$STATE_BUS" -o "$STATE_BUS" = "unknown" ] && STATE_BUS="usb" ;;
+  esac
+  [ "$STATE_MODE" = "MBIM" ] && [ -z "$STATE_BUS" -o "$STATE_BUS" = "unknown" ] && STATE_BUS="pcie"
+}
+
+device_exists() {
+  [ -c "$1" ] || { [ "${MODEM_MODE_ALLOW_REGULAR:-0}" = "1" ] && [ -e "$1" ]; }
+}
+
+detect_at_tool() {
+  if [ -n "${MODEM_AT_TOOL:-}" ]; then
+    printf '%s\n' "$MODEM_AT_TOOL"
+  elif command -v sms_tool_q >/dev/null 2>&1; then
+    printf '%s\n' sms_tool_q
+  elif command -v sms_tool >/dev/null 2>&1; then
+    printf '%s\n' sms_tool
+  fi
+}
+
+run_at() {
+  "$AT_TOOL" -D -d "$STATE_AT" at "$1" 2>&1
+}
+
+response_ok() {
+  printf '%s\n' "$1" | tr -d '\r' | grep -qE '^[[:space:]]*OK[[:space:]]*$'
+}
+
+response_error() {
+  printf '%s\n' "$1" | tr -d '\r' | grep -qE '(^|[[:space:]])ERROR([[:space:]]|$)|^[+]CM[ES] ERROR:'
+}
+
+at_lock_acquire() {
+  local owner
+  [ "$AT_LOCK_OWNED" = "1" ] && return 0
+  if ! mkdir "$AT_LOCK" 2>/dev/null; then
+    owner=$(cat "$AT_LOCK/pid" 2>/dev/null)
+    if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+      return 1
+    fi
+    rm -f "$AT_LOCK/pid"
+    rmdir "$AT_LOCK" 2>/dev/null
+    mkdir "$AT_LOCK" 2>/dev/null || return 1
+  fi
+  printf '%s\n' "$$" > "$AT_LOCK/pid" || return 1
+  AT_LOCK_OWNED=1
+}
+
+at_lock_release() {
+  [ "$AT_LOCK_OWNED" = "1" ] || return 0
+  if [ "$(cat "$AT_LOCK/pid" 2>/dev/null)" = "$$" ]; then
+    rm -f "$AT_LOCK/pid"
+    rmdir "$AT_LOCK" 2>/dev/null
+  fi
+  AT_LOCK_OWNED=0
+}
+
+write_job() {
+  local status="$1" target="$2" message="$3" session="$4"
+  {
+    printf 'status=%s\n' "$status"
+    printf 'target=%s\n' "$target"
+    printf 'message=%s\n' "$message"
+    printf 'session_id=%s\n' "$session"
+    printf 'vendor=%s\n' "${VENDOR_LABEL:-}"
+    printf 'model=%s\n' "${MODEL:-$STATE_MODEM}"
+    printf 'bus=%s\n' "${STATE_BUS:-}"
+    printf 'connection_mode=%s\n' "${STATE_MODE:-}"
+    printf 'updated=%s\n' "$(date +%s)"
+  } > "$JOB_TMP"
+  mv -f "$JOB_TMP" "$JOB_FILE"
+}
+
+job_get() {
+  sed -n "s/^$1=//p" "$JOB_FILE" 2>/dev/null | head -n 1
+}
+
+job_is_active() {
+  case "$(job_get status)" in
+    queued|applying|rebooting|recovering|verifying) return 0 ;;
+  esac
+  return 1
+}
+
+mode_label() {
+  case "$1" in
+    qmi_rmnet) printf 'QMI / RMNET' ;;
+    ecm) printf 'ECM' ;;
+    mbim) printf 'MBIM' ;;
+    rndis) printf 'RNDIS' ;;
+    ncm) printf 'NCM' ;;
+    rmnet) printf 'RMNET' ;;
+    ecm_ncm) printf 'ECM / NCM' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+option_allowed() {
+  case ",$OPTIONS," in *",$1,"*) return 0 ;; esac
+  return 1
+}
+
+options_json() {
+  local first=1 id
+  printf '['
+  OLD_IFS="$IFS"; IFS=','
+  for id in $OPTIONS; do
+    [ -n "$id" ] || continue
+    [ "$first" = "1" ] || printf ','
+    first=0
+    printf '{"id":"%s","label":"%s"}' "$(json_escape "$id")" "$(json_escape "$(mode_label "$id")")"
+  done
+  IFS="$OLD_IFS"
+  printf ']'
+}
+
+detect_identity() {
+  local ati upper mfr model cgmi cgmm
+  ati=$(run_at ATI)
+  mfr=$(printf '%s\n' "$ati" | tr -d '\r' | sed -n 's/^[Mm]anufacturer:[[:space:]]*//p' | head -n 1)
+  model=$(printf '%s\n' "$ati" | tr -d '\r' | sed -n 's/^[Mm]odel:[[:space:]]*//p' | head -n 1)
+  upper=$(printf '%s %s' "$STATE_MODEM" "$ati" | tr '[:lower:]' '[:upper:]')
+
+  case "$upper" in
+    *FIBOCOM*|*FM150*|*FM160*|*FM170*|*FM190*|*FM350*|*FM650*|*RW350*|*NL668*|*NL678*) VENDOR="fibocom"; VENDOR_LABEL="Fibocom" ;;
+    *MEIG*|*MEIGLINK*|*SRM815*|*SRM821*|*SRM825*) VENDOR="meig"; VENDOR_LABEL="MeigLink" ;;
+    *T99W*|*T77W*|*DP25*|*FOXCONN*) VENDOR="foxconn"; VENDOR_LABEL="Foxconn" ;;
+    *SIERRA*|*EM9190*|*EM9191*|*EM9291*|*MC7354*|*MC7355*) VENDOR="sierra"; VENDOR_LABEL="Sierra" ;;
+    *QUECTEL*|*RM5[0-9][0-9]*|*RG5[0-9][0-9]*|*EC2[0-9]*|*EG2[0-9]*|*EM1[0-9]*|*EP06*) VENDOR="quectel"; VENDOR_LABEL="Quectel" ;;
+    *)
+      cgmi=$(run_at 'AT+CGMI')
+      cgmm=$(run_at 'AT+CGMM')
+      upper=$(printf '%s %s %s' "$upper" "$cgmi" "$cgmm" | tr '[:lower:]' '[:upper:]')
+      case "$upper" in
+        *QUECTEL*) VENDOR="quectel"; VENDOR_LABEL="Quectel" ;;
+        *FIBOCOM*) VENDOR="fibocom"; VENDOR_LABEL="Fibocom" ;;
+        *MEIG*) VENDOR="meig"; VENDOR_LABEL="MeigLink" ;;
+        *T99W*|*T77W*|*FOXCONN*) VENDOR="foxconn"; VENDOR_LABEL="Foxconn" ;;
+        *SIERRA*) VENDOR="sierra"; VENDOR_LABEL="Sierra" ;;
+        *) VENDOR="unknown"; VENDOR_LABEL="Unknown" ;;
+      esac
+      [ -z "$mfr" ] && mfr=$(printf '%s\n' "$cgmi" | tr -d '\r' | awk 'NF && $0 !~ /^AT/ && $0 != "OK" {print; exit}')
+      [ -z "$model" ] && model=$(printf '%s\n' "$cgmm" | tr -d '\r' | awk 'NF && $0 !~ /^AT/ && $0 != "OK" {print; exit}')
+      ;;
+  esac
+
+  [ -z "$model" ] && model="$STATE_MODEM"
+  MODEL="$model"
+  MODEL_KEY=$(printf '%s %s' "$STATE_MODEM" "$MODEL" | tr '[:lower:]' '[:upper:]')
+  [ -n "$mfr" ] && MANUFACTURER="$mfr" || MANUFACTURER="$VENDOR_LABEL"
+}
+
+detect_state_vendor() {
+  local upper
+  upper=$(printf '%s' "$STATE_MODEM" | tr '[:lower:]' '[:upper:]')
+  case "$upper" in
+    *FIBOCOM*|*FM150*|*FM160*|*FM170*|*FM190*|*FM350*|*FM650*|*RW350*) VENDOR="fibocom"; VENDOR_LABEL="Fibocom" ;;
+    *MEIG*|*SRM815*|*SRM821*|*SRM825*) VENDOR="meig"; VENDOR_LABEL="MeigLink" ;;
+    *T99W*|*T77W*|*DP25*|*FOXCONN*) VENDOR="foxconn"; VENDOR_LABEL="Foxconn" ;;
+    *SIERRA*|*EM9190*|*EM9191*|*EM9291*) VENDOR="sierra"; VENDOR_LABEL="Sierra" ;;
+    *QUECTEL*|*RM5[0-9][0-9]*|*RG5[0-9][0-9]*) VENDOR="quectel"; VENDOR_LABEL="Quectel" ;;
+  esac
+}
+
+set_current_from_raw() {
+  CURRENT_ID=""
+  case "$VENDOR:$RAW_MODE" in
+    quectel:0) CURRENT_ID="qmi_rmnet" ;;
+    quectel:1) CURRENT_ID="ecm" ;;
+    quectel:2) CURRENT_ID="mbim" ;;
+    quectel:3) CURRENT_ID="rndis" ;;
+    quectel:5) CURRENT_ID="ncm" ;;
+    fibocom:17) CURRENT_ID="qmi_rmnet" ;;
+    fibocom:18) CURRENT_ID="ecm" ;;
+    fibocom:24) CURRENT_ID="rndis" ;;
+    fibocom:30) CURRENT_ID="mbim" ;;
+    meig:1) CURRENT_ID="ncm" ;;
+    meig:2)
+      case "$MODEL_KEY" in *SRM821*) CURRENT_ID="ecm" ;; *) CURRENT_ID="ecm_ncm" ;; esac
+      ;;
+    meig:3) CURRENT_ID="rndis" ;;
+    foxconn:90D5) CURRENT_ID="mbim" ;;
+    foxconn:9025) CURRENT_ID="rmnet" ;;
+    sierra:0X00001009) CURRENT_ID="mbim" ;;
+    sierra:0X00000109) CURRENT_ID="rmnet" ;;
+  esac
+  if [ -n "$CURRENT_ID" ]; then
+    CURRENT_LABEL=$(mode_label "$CURRENT_ID")
+  elif [ -n "$RAW_MODE" ]; then
+    CURRENT_LABEL="Unknown ($RAW_MODE)"
+  else
+    CURRENT_LABEL="Unknown"
+  fi
+}
+
+query_mode() {
+  local response prefix mask
+  OPTIONS=""
+  RAW_MODE=""
+  FIXED_MODE=0
+  REASON=""
+
+  case "$VENDOR" in
+    quectel)
+      response=$(run_at 'AT+QCFG="usbnet"')
+      RAW_MODE=$(printf '%s\n' "$response" | tr -d '\r' | sed -n 's/.*"usbnet",[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+      case "$MODEL_KEY" in
+        *RM500U*|*RG200U*) OPTIONS="ecm,mbim,rndis,ncm" ;;
+        *RG801*) OPTIONS="ecm,rndis,ncm" ;;
+        *EC200A*) OPTIONS="ecm,mbim,rndis,ncm" ;;
+        *EM05*|*EM12*|*EP06*|*EM120K*|*EM160R*) OPTIONS="qmi_rmnet,ecm,mbim,rndis" ;;
+        *) OPTIONS="qmi_rmnet,ecm,mbim,rndis,ncm" ;;
+      esac
+      ;;
+    fibocom)
+      case "$MODEL_KEY" in
+        *FM350*|*FM350R*|*RW350*)
+          RAW_MODE="24"
+          CURRENT_ID="rndis"
+          CURRENT_LABEL="RNDIS"
+          FIXED_MODE=1
+          REASON="This Fibocom FM350-family USB composition is fixed to RNDIS."
+          return 0
+          ;;
+      esac
+      response=$(run_at 'AT+GTUSBMODE?')
+      RAW_MODE=$(printf '%s\n' "$response" | tr -d '\r' | sed -n 's/^[+]GTUSBMODE:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+      OPTIONS="qmi_rmnet,ecm,rndis,mbim"
+      ;;
+    meig)
+      response=$(run_at 'AT+SER?')
+      RAW_MODE=$(printf '%s\n' "$response" | tr -d '\r' | sed -n 's/^[+]SER:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+      case "$MODEL_KEY" in
+        *SRM821*) OPTIONS="ncm,ecm,rndis" ;;
+        *SRM815*|*SRM825*) OPTIONS="ecm_ncm,rndis" ;;
+        *) OPTIONS=""; REASON="This MeigLink model has no verified mode mapping." ;;
+      esac
+      ;;
+    foxconn)
+      case "$MODEL_KEY" in
+        *T99W640*|*DP25*) prefix="AT+" ;;
+        *T99W175*|*T99W373*) prefix="AT^" ;;
+        *) REASON="This Foxconn model has no verified USB mode mapping."; return 0 ;;
+      esac
+      response=$(run_at "${prefix}USBSWITCH?")
+      RAW_MODE=$(printf '%s\n' "$response" | tr -d '\r' | sed -n 's/.*USBSWITCH:[[:space:]]*\([0-9A-Fa-f][0-9A-Fa-f]*\).*/\1/p' | head -n 1 | tr '[:lower:]' '[:upper:]')
+      OPTIONS="mbim,rmnet"
+      ;;
+    sierra)
+      case "$MODEL_KEY" in
+        *EM9190*|*EM9191*|*EM9291*) OPTIONS="mbim,rmnet" ;;
+        *) REASON="This Sierra model has no verified switchable USB composition."; return 0 ;;
+      esac
+      response=$(run_at 'AT!USBCOMP?')
+      mask=$(printf '%s\n' "$response" | tr -d '\r' | sed -n 's/.*Interface bitmask:[[:space:]]*\(0[xX][0-9A-Fa-f][0-9A-Fa-f]*\).*/\1/p' | head -n 1)
+      RAW_MODE=$(printf '%s' "$mask" | tr '[:lower:]' '[:upper:]')
+      ;;
+    *) REASON="Mode switching is not supported for this modem vendor."; return 0 ;;
+  esac
+
+  set_current_from_raw
+  if [ -z "$RAW_MODE" ] && [ -z "$REASON" ]; then
+    REASON="The modem did not return its current data-interface mode."
+  fi
+}
+
+collect_info() {
+  AVAILABLE=0
+  SWITCH_ENABLED=0
+  REASON=""
+  VENDOR="unknown"
+  VENDOR_LABEL="Unknown"
+  MODEL=""
+  MANUFACTURER=""
+  OPTIONS=""
+  CURRENT_ID=""
+  CURRENT_LABEL="Unknown"
+  RAW_MODE=""
+  FIXED_MODE=0
+
+  load_state
+  if [ -z "$STATE_STATUS" ]; then REASON="Modem-manager service is disabled."; return 1; fi
+  case "$STATE_STATUS" in
+    no_modem|rebooting) REASON="Modem is not currently available."; return 1 ;;
+  esac
+  if [ "$STATE_BUS" = "pcie" ]; then
+    detect_state_vendor
+    MODEL="$STATE_MODEM"
+    CURRENT_ID="$STATE_MODE"
+    CURRENT_LABEL="PCIe (${STATE_MODE:-unknown})"
+    REASON="Data-mode switching is disabled for PCIe modems."
+    AVAILABLE=1
+    return 0
+  fi
+  if [ "$STATE_BUS" != "usb" ]; then REASON="Unable to confirm that this is a USB modem."; return 1; fi
+  if [ -z "$STATE_AT" ] || ! device_exists "$STATE_AT"; then REASON="The confirmed AT port is unavailable."; return 1; fi
+  AT_TOOL=$(detect_at_tool)
+  if [ -z "$AT_TOOL" ]; then REASON="No compatible AT utility is installed."; return 1; fi
+  if ! at_lock_acquire; then REASON="The AT port is busy with another modem request."; return 1; fi
+  detect_identity
+  query_mode
+  at_lock_release
+  AVAILABLE=1
+  if [ -n "$OPTIONS" ] && [ "$FIXED_MODE" != "1" ] && [ -n "$RAW_MODE" ]; then
+    SWITCH_ENABLED=1
+  fi
+}
+
+emit_status() {
+  local job_status job_target job_message job_updated
+  job_status=$(job_get status)
+  job_target=$(job_get target)
+  job_message=$(job_get message)
+  job_updated=$(job_get updated)
+  printf '{'
+  printf '"available":%s,' "$([ "$AVAILABLE" = "1" ] && printf true || printf false)"
+  printf '"switch_enabled":%s,' "$([ "$SWITCH_ENABLED" = "1" ] && printf true || printf false)"
+  printf '"vendor":"%s",' "$(json_escape "$VENDOR_LABEL")"
+  printf '"model":"%s",' "$(json_escape "${MODEL:-$STATE_MODEM}")"
+  printf '"bus":"%s",' "$(json_escape "${STATE_BUS:-unknown}")"
+  printf '"connection_mode":"%s",' "$(json_escape "$STATE_MODE")"
+  printf '"current_mode":"%s",' "$(json_escape "$CURRENT_LABEL")"
+  printf '"current_id":"%s",' "$(json_escape "$CURRENT_ID")"
+  printf '"raw_mode":"%s",' "$(json_escape "$RAW_MODE")"
+  printf '"session_id":"%s",' "$(json_escape "$STATE_SESSION")"
+  printf '"reason":"%s",' "$(json_escape "$REASON")"
+  printf '"options":'; options_json; printf ','
+  printf '"job":{"status":"%s","target":"%s","message":"%s","updated":"%s"}' \
+    "$(json_escape "$job_status")" "$(json_escape "$job_target")" "$(json_escape "$job_message")" "$(json_escape "$job_updated")"
+  printf '}\n'
+}
+
+emit_active_job_status() {
+  load_state
+  AVAILABLE=1
+  SWITCH_ENABLED=0
+  VENDOR_LABEL=$(job_get vendor)
+  MODEL=$(job_get model)
+  [ -n "$MODEL" ] || MODEL="$STATE_MODEM"
+  [ -n "$STATE_BUS" -a "$STATE_BUS" != "unknown" ] || STATE_BUS=$(job_get bus)
+  [ -n "$STATE_MODE" -a "$STATE_MODE" != "unknown" ] || STATE_MODE=$(job_get connection_mode)
+  CURRENT_LABEL="Reconfiguring..."
+  CURRENT_ID=""
+  RAW_MODE=""
+  OPTIONS=""
+  REASON="A modem mode change is in progress."
+  emit_status
+}
+
+mode_value() {
+  case "$VENDOR:$1" in
+    quectel:qmi_rmnet) printf 0 ;; quectel:ecm) printf 1 ;; quectel:mbim) printf 2 ;; quectel:rndis) printf 3 ;; quectel:ncm) printf 5 ;;
+    fibocom:qmi_rmnet) printf 17 ;; fibocom:ecm) printf 18 ;; fibocom:rndis) printf 24 ;; fibocom:mbim) printf 30 ;;
+    meig:ncm) printf 1 ;; meig:ecm|meig:ecm_ncm) printf 2 ;; meig:rndis) printf 3 ;;
+    foxconn:mbim) printf 90D5 ;; foxconn:rmnet) printf 9025 ;;
+    sierra:mbim) printf 0x00001009 ;; sierra:rmnet) printf 0x00000109 ;;
+  esac
+}
+
+apply_mode_command() {
+  local target="$1" value prefix unlock
+  value=$(mode_value "$target")
+  [ -n "$value" ] || return 1
+  case "$VENDOR" in
+    quectel) SET_RESPONSE=$(run_at "AT+QCFG=\"usbnet\",$value") ;;
+    fibocom) SET_RESPONSE=$(run_at "AT+GTUSBMODE=$value") ;;
+    meig) SET_RESPONSE=$(run_at "AT+SER=$value,1") ;;
+    foxconn)
+      case "$MODEL_KEY" in *T99W640*|*DP25*) prefix="AT+" ;; *) prefix="AT^" ;; esac
+      SET_RESPONSE=$(run_at "${prefix}USBSWITCH=$value")
+      ;;
+    sierra)
+      unlock=$(run_at 'AT!ENTERCND="A710"')
+      response_ok "$unlock" || return 1
+      SET_RESPONSE=$(run_at "AT!USBCOMP=1,4,$value")
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+write_rebooting_state() {
+  local tmp="${STATE_FILE}.$$"
+  {
+    printf 'modem=unknown\n'
+    printf 'mode=unknown\n'
+    printf 'bus=usb\n'
+    printf 'apn=%s\n' "$STATE_APN"
+    printf 'at_device=\n'
+    printf 'status=rebooting\n'
+    printf 'revision=unknown\n'
+    printf 'temperature=\n'
+    printf 'session_id=%s\n' "$STATE_SESSION"
+  } > "$tmp"
+  mv -f "$tmp" "$STATE_FILE"
+}
+
+service_stop() {
+  "$SERVICE" stop >/dev/null 2>&1
+  SERVICE_STOPPED=1
+}
+
+service_start() {
+  "$SERVICE" start >/dev/null 2>&1
+  SERVICE_STOPPED=0
+}
+
+worker_cleanup() {
+  at_lock_release
+  if [ "$SERVICE_STOPPED" = "1" ]; then
+    service_start
+  fi
+  if [ "$WORKER_DONE" != "1" ]; then
+    write_job failed "$WORKER_TARGET" "Mode switch was interrupted; modem-manager was restarted." "$WORKER_SESSION"
+  fi
+  rm -f "$MODE_LOCK/pid"
+  rmdir "$MODE_LOCK" 2>/dev/null
+  rm -f "$JOB_TMP"
+}
+
+worker_fail() {
+  write_job failed "$WORKER_TARGET" "$1" "$WORKER_SESSION"
+  WORKER_DONE=1
+  exit 1
+}
+
+run_worker() {
+  WORKER_TARGET="$1"
+  WORKER_SESSION="$2"
+  trap worker_cleanup EXIT INT TERM
+
+  collect_info || worker_fail "$REASON"
+  [ "$STATE_SESSION" = "$WORKER_SESSION" ] || worker_fail "The modem changed before the mode switch started."
+  [ "$STATE_BUS" = "usb" ] || worker_fail "Data-mode switching is disabled for PCIe modems."
+  [ "$FIXED_MODE" != "1" ] || worker_fail "$REASON"
+  option_allowed "$WORKER_TARGET" || worker_fail "The selected mode is not supported by this modem."
+  [ "$CURRENT_ID" != "$WORKER_TARGET" ] || worker_fail "The modem is already using the selected mode."
+
+  at_lock_acquire || worker_fail "The AT port became busy before the mode switch."
+  write_job applying "$WORKER_TARGET" "Applying $(mode_label "$WORKER_TARGET") mode..." "$WORKER_SESSION"
+  service_stop
+  write_rebooting_state
+
+  SET_RESPONSE=""
+  apply_mode_command "$WORKER_TARGET" || worker_fail "The modem rejected the mode-switch preparation command."
+  if response_error "$SET_RESPONSE"; then
+    worker_fail "The modem rejected the requested data-interface mode."
+  fi
+
+  case "$VENDOR" in
+    fibocom)
+      # GTUSBMODE applies by rebooting the modem itself. Never add CFUN here.
+      local waited=0
+      while [ "$waited" -lt 10 ] && device_exists "$STATE_AT"; do sleep 1; waited=$((waited + 1)); done
+      if ! response_ok "$SET_RESPONSE" && device_exists "$STATE_AT"; then
+        worker_fail "Fibocom did not acknowledge or begin rebooting after GTUSBMODE."
+      fi
+      write_job rebooting "$WORKER_TARGET" "Fibocom is rebooting to apply the new mode..." "$WORKER_SESSION"
+      ;;
+    quectel)
+      response_ok "$SET_RESPONSE" || worker_fail "Quectel did not acknowledge the QCFG mode change."
+      write_job rebooting "$WORKER_TARGET" "Rebooting Quectel to apply the new mode..." "$WORKER_SESSION"
+      RESET_RESPONSE=$(run_at 'AT+CFUN=1,1')
+      if ! response_ok "$RESET_RESPONSE"; then
+        response_error "$RESET_RESPONSE" && worker_fail "Quectel accepted the mode but rejected the reboot command."
+        local reset_wait=0
+        while [ "$reset_wait" -lt 8 ] && device_exists "$STATE_AT"; do sleep 1; reset_wait=$((reset_wait + 1)); done
+        device_exists "$STATE_AT" && worker_fail "Quectel accepted the mode but did not start rebooting."
+      fi
+      ;;
+    *)
+      if response_ok "$SET_RESPONSE"; then
+        sleep 3
+        if device_exists "$STATE_AT"; then
+          PROBE_RESPONSE=$(run_at AT)
+          if response_ok "$PROBE_RESPONSE"; then
+            write_job rebooting "$WORKER_TARGET" "Rebooting the modem to apply the new mode..." "$WORKER_SESSION"
+            run_at 'AT+CFUN=1,1' >/dev/null 2>&1
+          fi
+        fi
+      elif device_exists "$STATE_AT"; then
+        worker_fail "The modem did not acknowledge the mode change or begin re-enumerating."
+      fi
+      write_job rebooting "$WORKER_TARGET" "Waiting for the modem to re-enumerate in the new mode..." "$WORKER_SESSION"
+      ;;
+  esac
+
+  at_lock_release
+  sleep "$REBOOT_WAIT"
+  write_job recovering "$WORKER_TARGET" "Restarting modem-manager and detecting the new interface..." "$WORKER_SESSION"
+  service_start
+
+  local elapsed=0 last_mode=""
+  while [ "$elapsed" -lt "$VERIFY_TIMEOUT" ]; do
+    sleep 3
+    elapsed=$((elapsed + 3))
+    load_state
+    if [ -n "$STATE_SESSION" ] && [ "$STATE_SESSION" != "$WORKER_SESSION" ] && [ "$STATE_BUS" = "usb" ] && device_exists "$STATE_AT"; then
+      write_job verifying "$WORKER_TARGET" "Verifying the modem's configured mode..." "$WORKER_SESSION"
+      if collect_info; then
+        last_mode="$CURRENT_LABEL"
+        if [ "$CURRENT_ID" = "$WORKER_TARGET" ]; then
+          write_job succeeded "$WORKER_TARGET" "Mode changed to $(mode_label "$WORKER_TARGET")." "$STATE_SESSION"
+          WORKER_DONE=1
+          exit 0
+        fi
+      fi
+    fi
+  done
+  [ -n "$last_mode" ] && worker_fail "The modem returned in $last_mode mode instead of $(mode_label "$WORKER_TARGET")."
+  worker_fail "Timed out waiting for the modem to return in $(mode_label "$WORKER_TARGET") mode."
+}
+
+start_job() {
+  local target="$1" session="$2" owner pid
+  case "$target" in qmi_rmnet|ecm|mbim|rndis|ncm|rmnet|ecm_ncm) ;; *) printf '{"error":"Invalid modem mode."}\n'; return 1 ;; esac
+  case "$session" in ''|*[!A-Za-z0-9._-]*) printf '{"error":"Invalid modem session."}\n'; return 1 ;; esac
+  collect_info || { printf '{"error":"%s"}\n' "$(json_escape "$REASON")"; return 1; }
+  [ "$STATE_SESSION" = "$session" ] || { printf '{"error":"The modem changed. Refresh the Control tab."}\n'; return 1; }
+  [ "$STATE_BUS" = "usb" ] || { printf '{"error":"Data-mode switching is disabled for PCIe modems."}\n'; return 1; }
+  [ "$FIXED_MODE" != "1" ] || { printf '{"error":"%s"}\n' "$(json_escape "$REASON")"; return 1; }
+  option_allowed "$target" || { printf '{"error":"The selected mode is not supported by this modem."}\n'; return 1; }
+  [ "$CURRENT_ID" != "$target" ] || { printf '{"error":"The modem is already using this mode."}\n'; return 1; }
+
+  if ! mkdir "$MODE_LOCK" 2>/dev/null; then
+    owner=$(cat "$MODE_LOCK/pid" 2>/dev/null)
+    if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+      printf '{"error":"Another modem mode change is already running."}\n'
+      return 1
+    fi
+    rm -f "$MODE_LOCK/pid"
+    rmdir "$MODE_LOCK" 2>/dev/null
+    mkdir "$MODE_LOCK" 2>/dev/null || { printf '{"error":"Unable to create the mode-switch lock."}\n'; return 1; }
+  fi
+
+  # Publish the parent PID before spawning so a simultaneous request cannot
+  # mistake the newly-created lock for a stale one.
+  printf '%s\n' "$$" > "$MODE_LOCK/pid"
+  write_job queued "$target" "Waiting to apply $(mode_label "$target") mode..." "$session"
+  nohup "$0" --worker "$target" "$session" > "$LOG_FILE" 2>&1 </dev/null &
+  pid=$!
+  printf '%s\n' "$pid" > "$MODE_LOCK/pid"
+  if ! kill -0 "$pid" 2>/dev/null; then
+    rm -f "$MODE_LOCK/pid"; rmdir "$MODE_LOCK" 2>/dev/null
+    write_job failed "$target" "Unable to start the mode-switch worker." "$session"
+    printf '{"error":"Unable to start the mode-switch worker."}\n'
+    return 1
+  fi
+  printf '{"accepted":true,"target":"%s","message":"Mode switch started."}\n' "$(json_escape "$target")"
+}
+
+case "$1" in
+  --status|"")
+    if job_is_active; then emit_active_job_status; else collect_info >/dev/null 2>&1; emit_status; fi
+    ;;
+  --start) start_job "$2" "$3" ;;
+  --worker) run_worker "$2" "$3" ;;
+  *) printf '{"error":"Usage: modem-mode --status | --start MODE SESSION"}\n'; exit 1 ;;
+esac

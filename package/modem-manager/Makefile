@@ -37,6 +37,9 @@ define Package/modem-manager/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) ./files/modem-signal $(1)/usr/bin/modem-signal
 
+	# Install the USB modem data-mode control helper
+	$(INSTALL_BIN) ./files/modem-mode $(1)/usr/bin/modem-mode
+
 	# Install the self-contained SMS collector and PDU decoder
 	$(INSTALL_BIN) ./files/modem-sms $(1)/usr/bin/modem-sms
 
@@ -55,6 +58,10 @@ define Package/modem-manager/install
 	# Install the LuCI controller with reinit action
 	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/controller
 	$(INSTALL_DATA) ./files/modemmanager-controller.lua $(1)/usr/lib/lua/luci/controller/modemmanager.lua
+
+	# Install the normalized, vendor-aware AT command preset catalog
+	$(INSTALL_DIR) $(1)/usr/share/modem-manager
+	$(INSTALL_DATA) ./files/at-command-presets.json $(1)/usr/share/modem-manager/at-command-presets.json
 endef
 
 $(eval $(call BuildPackage,modem-manager))

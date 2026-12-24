@@ -47,6 +47,7 @@ WWAN_IFACE="" # Confirmed data interface name
 CM_TOOL="" # Detected quectel-CM binary (empty = AT mode)
 AT_TOOL="" # Detected AT command tool: sms_tool or sms_tool_q
 MODE="" # "AT", "CM", "DHCP", or "MBIM" — set during init
+BUS_TYPE="" # "usb" or "pcie" — exported to LuCI for safe mode controls
 ASSIGNED_IP="" # IP from AT+CGPADDR (AT mode only)
 ASSIGNED_MASK="255.255.255.0"
 ASSIGNED_GW=""
@@ -126,6 +127,7 @@ write_state_file() {
   cat > "$STATE_TMP" <<EOF
 modem=${state_modem}
 mode=$MODE
+bus=${BUS_TYPE:-unknown}
 apn=$APN
 at_device=$AT_DEVICE
 status=$STATUS
@@ -610,6 +612,7 @@ _sysfs_usb_list() {
 detect_modem_usb() {
   local detected_driver=""
   local detected_desc=""
+  BUS_TYPE=""
 
   # ── Tool availability check ────────────────────────────────────────────
   local has_lspci=0 has_lsusb=0
@@ -636,6 +639,7 @@ detect_modem_usb() {
         fi
 
         MODE="CM"
+        BUS_TYPE="pcie"
         log "Detected: $DETECTED_MODEM_NAME | driver=$mhi_drv"
 
         if ! _detect_cm_binary; then
@@ -702,6 +706,7 @@ detect_modem_usb() {
       if _pci_match_vidpid "$vidpid"; then
         if [ -c "$MBIM_DEVICE" ]; then
           MODE="MBIM"
+          BUS_TYPE="pcie"
           DETECTED_MODEM_NAME="Fibocom FM350-GL 5G (PCIe MBIM Mode)"
           log "Detected: $DETECTED_MODEM_NAME | VID:PID=$vidpid"
           return 0
@@ -742,6 +747,7 @@ detect_modem_usb() {
                   17cb:0309) DETECTED_MODEM_NAME="Qualcomm SDX72 [Snapdragon X72 5G] (PCIe MHI)" ;;
                 esac
                 MODE="CM"
+                BUS_TYPE="pcie"
                 log "Detected (sysfs PCI): $DETECTED_MODEM_NAME | driver=$mhi_drv"
                 _detect_cm_binary || return 1
                 return 0
@@ -754,6 +760,7 @@ detect_modem_usb() {
           if [ "$vidpid" = "$mpvid" ]; then
             if [ -c "$MBIM_DEVICE" ]; then
               MODE="MBIM"
+              BUS_TYPE="pcie"
               DETECTED_MODEM_NAME="Fibocom FM350-GL 5G (PCIe MBIM Mode)"
               log "Detected (sysfs PCI): $DETECTED_MODEM_NAME | VID:PID=$vidpid"
               return 0
@@ -797,18 +804,19 @@ detect_modem_usb() {
       intf_drvs=$(echo $intf_drvs | tr ' ' '\n' | sort -u | tr '\n' ' ')
       local all_drvs="$intf_drvs $drv"
 
-      echo "$all_drvs" | grep -qE "rndis_host|cdc_ether|cdc_mbim|qmi_wwan|option" || continue
+      echo "$all_drvs" | grep -qiE "rndis_host|cdc_ether|cdc_ncm|cdc_mbim|qmi_wwan|gobinet|option" || continue
 
       DETECTED_MODEM_NAME=$(normalize_usb_product_name "$prod")
+      BUS_TYPE="usb"
 
-      if echo "$all_drvs" | grep -q "rndis_host"; then
+      if echo "$all_drvs" | grep -qi "rndis_host"; then
         if _is_fibocom_at "$vidpid"; then MODE="AT"; else MODE="DHCP"; fi
-      elif echo "$all_drvs" | grep -q "cdc_ether"; then
+      elif echo "$all_drvs" | grep -qiE "cdc_ether|cdc_ncm"; then
         MODE="DHCP"
-      elif echo "$all_drvs" | grep -qE "cdc_mbim|qmi_wwan"; then
+      elif echo "$all_drvs" | grep -qiE "cdc_mbim|qmi_wwan|gobinet"; then
         MODE="CM"
         _detect_cm_binary
-      elif echo "$all_drvs" | grep -q "option"; then
+      elif echo "$all_drvs" | grep -qi "option"; then
         MODE="AT"
       else
         continue
@@ -830,19 +838,20 @@ detect_modem_usb() {
       vidpid=$(_vidpid_for_devnum "$devnum")
       log "detect_modem_usb: lsusb devnum=$devnum vid:pid=$vidpid drivers='$drivers'"
 
-      echo "$drivers" | grep -qE "rndis_host|cdc_ether|cdc_mbim|qmi_wwan|^option$" || continue
+      echo "$drivers" | grep -qiE "rndis_host|cdc_ether|cdc_ncm|cdc_mbim|qmi_wwan|gobinet|^option$" || continue
 
       DETECTED_MODEM_NAME=$(lsusb 2>/dev/null | grep "Device $devnum:" | sed 's/.*ID [0-9a-f]*:[0-9a-f]*[[:space:]]*//' | head -1)
       DETECTED_MODEM_NAME=$(normalize_usb_product_name "$DETECTED_MODEM_NAME")
+      BUS_TYPE="usb"
 
-      if echo "$drivers" | grep -q "rndis_host"; then
+      if echo "$drivers" | grep -qi "rndis_host"; then
         if _is_fibocom_at "$vidpid"; then MODE="AT"; else MODE="DHCP"; fi
-      elif echo "$drivers" | grep -q "cdc_ether"; then
+      elif echo "$drivers" | grep -qiE "cdc_ether|cdc_ncm"; then
         MODE="DHCP"
-      elif echo "$drivers" | grep -qE "cdc_mbim|qmi_wwan"; then
+      elif echo "$drivers" | grep -qiE "cdc_mbim|qmi_wwan|gobinet"; then
         MODE="CM"
         _detect_cm_binary
-      elif echo "$drivers" | grep -q "^option$"; then
+      elif echo "$drivers" | grep -qi "^option$"; then
         MODE="AT"
       else
         continue
@@ -1472,7 +1481,7 @@ _watchdog_usb_cm() {
 # ══════════════════════════════════════════════════════════════════════════════
 
 redetect_modem() {
-  MODE="" ; DETECTED_MODEM_NAME="" ; ATI_REVISION="" ; CM_TOOL="" ; TEMPERATURE=""
+  MODE="" ; BUS_TYPE="" ; DETECTED_MODEM_NAME="" ; ATI_REVISION="" ; CM_TOOL="" ; TEMPERATURE=""
   USB_CM_SOFT_RECOVERY_COUNT=0
   local retries=0
   while ! detect_modem_usb || [ -z "$MODE" ]; do

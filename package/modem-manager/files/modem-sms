@@ -371,10 +371,10 @@ send_with_timeout() {
     local output pid watchdog status
     case "$AT_TIMEOUT_MODE" in
         command)
-            timeout -s KILL 20 "$tool" -d "$device" -- send "$SEND_NUMBER" "$SEND_TEXT" 2>&1
+            timeout -s KILL 120 "$tool" -d "$device" -- send "$SEND_NUMBER" "$SEND_TEXT" 2>&1
             ;;
         busybox)
-            busybox timeout -s KILL 20 "$tool" -d "$device" -- send "$SEND_NUMBER" "$SEND_TEXT" 2>&1
+            busybox timeout -s KILL 120 "$tool" -d "$device" -- send "$SEND_NUMBER" "$SEND_TEXT" 2>&1
             ;;
         *)
             output="$LOCK/send-output"
@@ -384,7 +384,7 @@ send_with_timeout() {
             (
                 timer=""
                 trap '[ -n "$timer" ] && kill "$timer" 2>/dev/null; exit 0' HUP INT TERM
-                sleep 20 &
+                sleep 120 &
                 timer=$!
                 wait "$timer" || exit 0
                 kill -TERM "$pid" 2>/dev/null
@@ -483,13 +483,19 @@ fi
 locked=1
 printf "%s\n" "$$" > "$LOCK/pid"
 
-# Reject unsupported transports and invalid payloads before opening the AT
-# port. The LuCI check is only presentation; this is the security boundary.
+# Validate transport support and payloads before opening the AT port. PCIe
+# character devices require the modified sms_tool_q raw MHI sender.
 if [ "$ACTION" = send ]; then
     case "$device" in
+        /dev/wwan0at0|/dev/mhi_DUN|/dev/mhi_AT)
+            if [ "$tool" != sms_tool_q ]; then
+                printf '{"error":"PCIe SMS sending requires the modified sms_tool_q utility.","code":"send_unsupported"}\n'
+                exit 1
+            fi
+            ;;
         /dev/ttyUSB0|/dev/ttyUSB1|/dev/ttyUSB2) ;;
         *)
-            printf '{"error":"SMS sending is temporarily unavailable for PCIe modems.","code":"send_unsupported"}\n'
+            printf '{"error":"SMS sending is unavailable for this AT port.","code":"send_unsupported"}\n'
             exit 1
             ;;
     esac
